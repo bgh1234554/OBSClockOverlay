@@ -91,6 +91,9 @@
     <label>지름(px)
       <input type="number" id="diameter" min="300" max="1500" step="10" value="820">
     </label>
+    <label>시간대
+      <select id="timezone"></select>
+    </label>
   </div>
 
   <div class="row">
@@ -138,9 +141,139 @@
       while (match = search.exec(query))
         urlParams[decode(match[1])] = decode(match[2]);
   })();
+  
   var output = document.getElementById("output");
   if (urlParams["style"]) output.setAttribute("style", urlParams["style"]);
   if (urlParams["bodyStyle"]) document.body.setAttribute("style", urlParams["bodyStyle"]);
+  
+  // ===== Timezone (기본: 로컬) =====
+  const localTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  // tz 파라미터가 없으면 ''(로컬)
+  let selectedTz = urlParams["tz"] || "";
+
+  // Intl formatter 캐시(매초 새로 만들면 비용 큼)
+  const _dtfCache = new Map();
+  function getPartsInZone(date, tz) {
+    const zone = tz || localTz;
+    let dtf = _dtfCache.get(zone);
+    if (!dtf) {
+      dtf = new Intl.DateTimeFormat('ko-KR', {
+        timeZone: zone,
+        year: 'numeric', month: '2-digit', day: '2-digit',
+        weekday: 'short',
+        hour: '2-digit', minute: '2-digit', second: '2-digit',
+        hour12: false,
+      });
+      _dtfCache.set(zone, dtf);
+    }
+    const parts = dtf.formatToParts(date);
+    const out = {};
+    for (const p of parts) {
+      if (p.type !== 'literal') out[p.type] = p.value;
+    }
+    return out; // {year, month, day, weekday, hour, minute, second}
+  }
+
+  // format은 moment의 "일부 토큰"만 지원(네 기본 포맷은 커버됨)
+  function formatClockInZone(date, tz, fmt) {
+    const p = getPartsInZone(date, tz);
+    const f = fmt || 'YYYY-MM-DD (ddd) HH:mm:ss';
+    return f
+      .replace(/YYYY/g, p.year)
+      .replace(/MM/g, p.month)
+      .replace(/DD/g, p.day)
+      .replace(/HH/g, p.hour)
+      .replace(/mm/g, p.minute)
+      .replace(/ss/g, p.second)
+      .replace(/ddd/g, p.weekday);
+  }
+
+  // (UTC+09:00) 같은 라벨 만들기용 (브라우저가 지원하면)
+  const _offsetCache = new Map();
+  function tzOffsetLabel(tz) {
+    if (_offsetCache.has(tz)) return _offsetCache.get(tz);
+    let label = '';
+    try {
+      const parts = new Intl.DateTimeFormat('en-US', {
+        timeZone: tz,
+        timeZoneName: 'shortOffset',
+        hour: '2-digit', minute: '2-digit',
+        hour12: false,
+      }).formatToParts(new Date());
+      const name = parts.find(p => p.type === 'timeZoneName')?.value || '';
+      label = name.replace('GMT', 'UTC'); // UTC+09:00
+    } catch (e) {
+      label = '';
+    }
+    const out = label ? `(${label})` : '';
+    _offsetCache.set(tz, out);
+    return out;
+  }
+
+  function getSupportedTimeZones() {
+    if (typeof Intl.supportedValuesOf === 'function') {
+      try { return Intl.supportedValuesOf('timeZone'); } catch (e) {}
+    }
+    // OBS/구버전 대비 fallback
+    return [localTz, 'UTC', 'Asia/Seoul', 'Asia/Tokyo', 'America/New_York', 'Europe/London'];
+  }
+
+  const _offsetMinCache = new Map();
+
+  function getOffsetMinutes(tz, date = new Date()) {
+    const key = tz + '|' + date.toISOString().slice(0, 10); // 날짜 단위 캐시(대충 충분)
+    if (_offsetMinCache.has(key)) return _offsetMinCache.get(key);
+
+    // tz에서의 "벽시계 시간" 파트를 뽑아서
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: tz,
+      year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', second: '2-digit',
+      hour12: false,
+    }).formatToParts(date);
+
+    const map = {};
+    for (const p of parts) if (p.type !== 'literal') map[p.type] = p.value;
+
+    const y = +map.year, mo = +map.month, d = +map.day;
+    const h = +map.hour, mi = +map.minute, s = +map.second;
+
+    // "tz의 벽시계 시간"을 UTC로 간주한 타임스탬프를 만들고,
+    const asIfUtc = Date.UTC(y, mo - 1, d, h, mi, s);
+
+    // 실제 지금(date.getTime())와 차이를 보면 그게 오프셋
+    const offsetMin = Math.round((asIfUtc - date.getTime()) / 60000);
+
+    _offsetMinCache.set(key, offsetMin);
+    return offsetMin;
+  }
+
+  function buildTimezoneSelect(selectEl) {
+    const now = new Date();
+    const list = getSupportedTimeZones();
+
+    // 로컬/UTC는 위로 고정하고, 나머지만 정렬
+    const rest = list.filter(tz => tz !== localTz && tz !== 'UTC');
+
+    rest.sort((a, b) => {
+      const oa = getOffsetMinutes(a, now);
+      const ob = getOffsetMinutes(b, now);
+      if (oa !== ob) return oa - ob;          // 오프셋 순
+      return a.localeCompare(b);              // 오프셋 같으면 알파벳
+    });
+
+    selectEl.innerHTML = '';
+    selectEl.appendChild(new Option(`로컬 (${localTz})`, ''));
+    if (list.includes('UTC')) selectEl.appendChild(new Option(`(UTC+00:00) UTC`, 'UTC'));
+
+    for (const tz of rest) {
+      const text = `${tzOffsetLabel(tz)} ${tz}`.trim();
+      selectEl.appendChild(new Option(text, tz));
+    }
+
+    selectEl.value = selectedTz || '';
+  }
+
   // ===== 아날로그 토글/옵션(초기값) =====
   const truthy = v => /^(1|true|yes|on)$/i.test((v||'').trim());
   let analogOn = (urlParams["analog"] === undefined)
@@ -152,6 +285,7 @@
     const v = /px|vw|vh|%/.test(size) ? size : (size+'px');
     document.documentElement.style.setProperty('--diameter', v);
   }
+  
   // 색상 커스터마이즈 (?handHourColor=%23ff0000 처럼 #은 %23로)
   const colorMap = {
     tickColor:        '--tick-color',
@@ -206,21 +340,44 @@
     document.getElementById('output').classList.add('center-in-clock');
   }
 
+  // function updateAnalog() {
+  //   const now = new Date();
+  //   const s = now.getSeconds() //+ now.getMilliseconds()/1000;
+  //   const m = now.getMinutes() + s/60;
+  //   const h = (now.getHours()%12) + m/60;
+
+  //   const sDeg = s*6;       // 360/60
+  //   const mDeg = m*6;       // 360/60
+  //   const hDeg = h*30;      // 360/12
+
+  //   function setHand(id, length, deg){
+  //     const p = polar(length, deg);
+  //     const el = document.getElementById(id);
+  //     el.setAttribute('x2', p.x);
+  //     el.setAttribute('y2', p.y);
+  //   }
+  //   setHand('secondHand', 330, sDeg);
+  //   setHand('minuteHand', 300, mDeg);
+  //   setHand('hourHand',   220, hDeg);
+  // }
+
   function updateAnalog() {
     const now = new Date();
-    const s = now.getSeconds() //+ now.getMilliseconds()/1000;
-    const m = now.getMinutes() + s/60;
-    const h = (now.getHours()%12) + m/60;
+    const p = getPartsInZone(now, selectedTz);
 
-    const sDeg = s*6;       // 360/60
-    const mDeg = m*6;       // 360/60
-    const hDeg = h*30;      // 360/12
+    const s = parseInt(p.second, 10);
+    const m = parseInt(p.minute, 10) + s / 60;
+    const h = (parseInt(p.hour, 10) % 12) + m / 60;
+
+    const sDeg = s * 6;
+    const mDeg = m * 6;
+    const hDeg = h * 30;
 
     function setHand(id, length, deg){
-      const p = polar(length, deg);
+      const pt = polar(length, deg);
       const el = document.getElementById(id);
-      el.setAttribute('x2', p.x);
-      el.setAttribute('y2', p.y);
+      el.setAttribute('x2', pt.x);
+      el.setAttribute('y2', pt.y);
     }
     setHand('secondHand', 330, sDeg);
     setHand('minuteHand', 300, mDeg);
@@ -236,13 +393,23 @@
 //   if (analogOn) updateAnalog();
 // }, 1000);
 // c();
+  // function tick() {
+  //   // 디지털 표기 갱신
+  //   output.innerText = moment().format(urlParams["format"] || 'YYYY-MM-DD (ddd) HH:mm:ss');
+  //   // 아날로그 갱신
+  //   if (analogOn) updateAnalog();
+
+  //   // 다음 초의 0ms에 맞춰 스케줄
+  //   const now = Date.now();
+  //   const delay = 1000 - (now % 1000);
+  //   setTimeout(tick, delay);
+  // }
   function tick() {
-    // 디지털 표기 갱신
-    output.innerText = moment().format(urlParams["format"] || 'YYYY-MM-DD (ddd) HH:mm:ss');
-    // 아날로그 갱신
+    const fmt = urlParams["format"] || 'YYYY-MM-DD (ddd) HH:mm:ss';
+    output.innerText = formatClockInZone(new Date(), selectedTz, fmt);
+
     if (analogOn) updateAnalog();
 
-    // 다음 초의 0ms에 맞춰 스케줄
     const now = Date.now();
     const delay = 1000 - (now % 1000);
     setTimeout(tick, delay);
@@ -261,6 +428,13 @@
   const elBgFile = $('#bgFile'), elClearBg = $('#clearBgImage');
   const elApplyPageBg = $('#applyBgToPage');
   const elPanel = $('#controls'), elHidePanel = $('#hidePanel'), elShowPanel = $('#showPanelBtn');
+  const elTz = $('#timezone');
+  if (elTz) {
+    buildTimezoneSelect(elTz);
+    elTz.addEventListener('change', () => {
+      selectedTz = elTz.value; // ''면 로컬
+    });
+  }
 
   function setVar(name, value){ document.documentElement.style.setProperty(name, value); }
 
@@ -344,6 +518,8 @@
     if (urlParams["handSecondColor"]) elSecond.value = urlParams["handSecondColor"];
     if (urlParams["tickColor"])       elTick.value   = urlParams["tickColor"];
     if (urlParams["tickMajorColor"])  elTickMajor.value = urlParams["tickMajorColor"];
+    if (elTz && urlParams["tz"]) elTz.value = urlParams["tz"];
+    if (elTz) selectedTz = elTz.value;
 
     applyColors(); applyDiameter(); applyBgSolid();
   })();
@@ -358,6 +534,7 @@
     params.set('handSecondColor', elSecond.value);
     params.set('tickColor', elTick.value);
     params.set('tickMajorColor', elTickMajor.value);
+    if (elTz && elTz.value) params.set('tz', elTz.value);
     const link = location.origin + location.pathname + '?' + params.toString();
     navigator.clipboard.writeText(link).then(()=> alert('현재 설정 링크를 복사했습니다.'));
   });
